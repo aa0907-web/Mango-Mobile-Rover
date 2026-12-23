@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mango AI Rover V2</title>
+<style>
+*{box-sizing:border-box}body{background:#101827;color:#eee;font:16px system-ui;margin:0;padding:16px}main{max-width:540px;margin:auto}h1{font-size:24px}button{width:100%;padding:15px;margin:5px 0;border:0;border-radius:10px;background:#2563eb;color:white;font-size:17px}button:disabled{opacity:.45}#stop{background:#b91c1c}canvas{width:100%;background:#263244;border-radius:12px}video{display:none}section{background:#1e293b;padding:14px;border-radius:12px;margin:10px 0}progress{width:65%;accent-color:#4ade80}#action{font-size:24px;color:#4ade80}small{color:#cbd5e1}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js"></script>
+</head>
+<body><main>
+<h1>MANGO AI ROVER V2</h1><p>AI 單指比例轉向控制</p>
+<button id="connect">1. 連接無人車</button>
+<button id="camera">2. 開啟攝影機</button>
+<button id="arm" disabled>3. 啟用手勢控制</button>
+<button id="stop">■ 緊急停止（解除控制）</button>
+<button id="disconnect">中斷連線並關閉攝影機</button>
+<video id="video" playsinline muted></video><canvas id="view" width="640" height="480"></canvas>
+<section><div id="status">尚未連線</div><div id="action">停止</div><p>角度：<span id="angle">—</span></p><p>左輪 <progress id="lp" max="100" value="0"></progress> <span id="lv">0</span>%</p><p>右輪 <progress id="rp" max="100" value="0"></progress> <span id="rv">0</span>%</p><small id="packet">S</small></section>
+<p>食指朝上前進，偏左或偏右轉彎。握拳、朝下或離開鏡頭停止。先架空車輪測試。</p>
+</main><script>
+'use strict';
+const $=id=>document.getElementById(id);
+const SERVICE='0000ffa0-0000-1000-8000-00805f9b34fb';
+const CHAR='0000ffa1-0000-1000-8000-00805f9b34fb';
+const video=$('video'), canvas=$('view'), ctx=canvas.getContext('2d');
+let device=null, characteristic=null, stream=null, hands=null;
+let armed=false, busy=false, cameraRunning=false, cameraStarting=false, connecting=false;
+let lastFrame=0, validSince=null, smooth=null, target=[0,0], lastAngle=null;
+let generation=0, neutralSeen=false;
+const encoder=new TextEncoder();
+function status(s){$('status').textContent=s;}
+function resetGesture(){validSince=null;smooth=null;target=[0,0];lastAngle=null;}
+function display(l,r,a){$('lp').value=l;$('rp').value=r;$('lv').textContent=l;$('rv').textContent=r;$('angle').textContent=a===null?'—':Math.round(a)+'°';$('action').textContent=!l&&!r?'停止':l===r?'直線前進':l<r?'前進＋左轉':'前進＋右轉';$('packet').textContent=l||r?`D${l},${r};`:'S';}
+function buttons(){$('arm').disabled=armed||!characteristic||!cameraRunning||document.hidden;$('connect').disabled=connecting||!!characteristic;$('camera').disabled=cameraStarting||cameraRunning;}
+function disarm(){armed=false;neutralSeen=false;resetGesture();display(0,0,null);buttons();}
+async function write(s){const c=characteristic;if(!c||!device?.gatt.connected)return;await c.writeValueWithoutResponse(encoder.encode(s));}
+async function tick(){if(busy||!characteristic)return;busy=true;try{const fresh=performance.now()-lastFrame<300; if(!fresh){resetGesture();neutralSeen=false;}const [l,r]=armed&&fresh&&!document.hidden?target:[0,0];display(l,r,armed?lastAngle:null);await write(l||r?`D${l},${r};`:'S');}catch(e){disarm();status('BLE 傳送失敗：'+e.message);device?.gatt.disconnect();}finally{busy=false;}}
+setInterval(tick,100);
+$('connect').onclick=async()=>{if(connecting||characteristic)return;connecting=true;buttons();disarm();try{if(!navigator.bluetooth)throw Error('請使用 Android Chrome 與 HTTPS 網頁');device=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'TK-0109'}],optionalServices:[SERVICE]});device.addEventListener('gattserverdisconnected',()=>{characteristic=null;disarm();status('藍牙已斷線');});const server=await device.gatt.connect();const service=await server.getPrimaryService(SERVICE);const c=await service.getCharacteristic(CHAR);await c.writeValueWithoutResponse(encoder.encode('S'));characteristic=c;status('BLE 已連線，尚未啟用控制');}catch(e){characteristic=null;device?.gatt.disconnect();status('連線失敗：'+e.message);}finally{connecting=false;buttons();}};
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z);}
+function joint(a,b,c){const u=[a.x-b.x,a.y-b.y,a.z-b.z],v=[c.x-b.x,c.y-b.y,c.z-b.z];const n=Math.hypot(...u)*Math.hypot(...v);return n?Math.acos(Math.max(-1,Math.min(1,u.reduce((s,x,i)=>s+x*v[i],0)/n)))*180/Math.PI:0;}
+function extended(p,m,j,t){return joint(p[m],p[j],p[t])>155&&dist(p[t],p[0])>1.08*dist(p[j],p[0]);}
+function getAngle(p,w,h){if(!extended(p,5,6,8)||extended(p,9,10,12)||extended(p,13,14,16)||extended(p,17,18,20))return null;const thumb=joint(p[2],p[3],p[4])>155&&dist(p[4],p[5])>.8*dist(p[0],p[9]);if(thumb)return null;const dx=-(p[8].x-p[5].x)*w,dy=(p[8].y-p[5].y)*h;if(Math.hypot(dx,dy)<20)return null;const a=Math.atan2(dx,-dy)*180/Math.PI;return Math.abs(a)<=100?a:null;}
+function results(res){if(!cameraRunning||document.hidden)return;const w=video.videoWidth||640,h=video.videoHeight||480;canvas.width=w;canvas.height=h;ctx.save();ctx.translate(w,0);ctx.scale(-1,1);ctx.drawImage(res.image,0,0,w,h);const p=res.multiHandLandmarks?.length===1?res.multiHandLandmarks[0]:null;if(p){drawConnectors(ctx,p,HAND_CONNECTIONS,{color:'#22c55e',lineWidth:3});drawLandmarks(ctx,p,{color:'#facc15',radius:2});}ctx.restore();const now=performance.now();if(now-lastFrame>=300){resetGesture();neutralSeen=false;}lastFrame=now;const a=p?getAngle(p,w,h):null;if(a===null){resetGesture();neutralSeen=true;return;}if(!armed||!neutralSeen){resetGesture();return;}if(validSince===null)validSince=now;smooth=smooth===null?a:.65*smooth+.35*a;lastAngle=smooth;if(now-validSince<200){target=[0,0];return;}const t=Math.min(1,Math.max(0,(Math.abs(smooth)-10)/80));const inner=Math.round(50-30*t);target=smooth<0?[inner,50]:[50,inner];}
+async function loop(token){if(!cameraRunning||token!==generation)return;try{if(video.readyState>=2)await hands.send({image:video});}catch(e){disarm();cameraRunning=false;stream?.getTracks().forEach(t=>t.stop());status('AI 辨識失敗：'+e.message);buttons();return;}if(cameraRunning&&token===generation)requestAnimationFrame(()=>loop(token));}
+$('camera').onclick=async()=>{if(cameraStarting||cameraRunning)return;cameraStarting=true;buttons();const token=++generation;try{if(!window.Hands)throw Error('MediaPipe 未載入，請確認網路');const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false});if(token!==generation){s.getTracks().forEach(t=>t.stop());return;}stream=s;video.srcObject=stream;await video.play();if(token!==generation)return;hands=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});hands.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.7,minTrackingConfidence:.7});hands.onResults(results);cameraRunning=true;lastFrame=0;status('攝影機已開啟，等待啟用');loop(token);}catch(e){stream?.getTracks().forEach(t=>t.stop());status('攝影機失敗：'+e.message);}finally{cameraStarting=false;buttons();}};
+$('arm').onclick=()=>{if(!characteristic||!cameraRunning||document.hidden)return;resetGesture();neutralSeen=false;armed=true;status('控制已啟用：先握拳或移開手，再伸出食指');buttons();};
+$('stop').onclick=()=>{disarm();status('緊急停止，需重新啟用');tick();};
+$('disconnect').onclick=()=>{disarm();generation++;cameraRunning=false;stream?.getTracks().forEach(t=>t.stop());video.srcObject=null;device?.gatt.disconnect();characteristic=null;status('已關閉控制');buttons();};
+document.addEventListener('visibilitychange',()=>{if(document.hidden){disarm();tick();}});
+window.addEventListener('pagehide',()=>{disarm();tick();device?.gatt.disconnect();});
+buttons();
+</script></body></html>
